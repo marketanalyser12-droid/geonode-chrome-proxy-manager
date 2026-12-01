@@ -1,0 +1,210 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Text;
+
+namespace GeonodeChromeProxyManager;
+
+internal sealed class ProxyRelay : IAsyncDisposable
+{
+    private static readonly Encoding HeaderEncoding = Encoding.Latin1;
+    private static readonly byte[] HeaderEnd = "\r\n\r\n"u8.ToArray();
+    private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+    private readonly CancellationTokenSource shutdown = new();
+    private readonly ConcurrentDictionary<int, Task> clients = new();
+    private readonly ProxyEndpoint endpoint;
+    private readonly string authorization;
+    private readonly Task acceptLoop;
+    private int connectionId;
+
+    public ProxyRelay(ProxyEndpoint endpoint)
+    {
+        this.endpoint = endpoint;
+        authorization = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{endpoint.Username}:{endpoint.Password}"));
+        listener.Start();
+        Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        acceptLoop = AcceptAsync();
+    }
+
+    public int Port { get; }
+
+    private async Task AcceptAsync()
+    {
+        try
+        {
+            while (!shutdown.IsCancellationRequested)
+            {
+                var browser = await listener.AcceptTcpClientAsync(shutdown.Token).ConfigureAwait(false);
+                var id = ++connectionId;
+                var task = HandleAsync(browser, shutdown.Token);
+                clients[id] = task;
+                _ = task.ContinueWith(completed => clients.TryRemove(id, out var _),
+                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
+        catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
+        catch (SocketException) when (shutdown.IsCancellationRequested) { }
+    }
+
+    private async Task HandleAsync(TcpClient browser, CancellationToken token)
+    {
+        using (browser)
+        using (var gateway = new TcpClient())
+        using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(token))
+        {
+            var browserStream = browser.GetStream();
+            var replyStarted = false;
+            try
+            {
+                handshake.CancelAfter(TimeSpan.FromSeconds(20));
+                var deadline = handshake.Token;
+                var request = await ReadHeaderAsync(browserStream, deadline).ConfigureAwait(false);
+                if (request is null)
+                    return;
+                var lines = request.Value.Text.Split("\r\n");
+                var start = lines[0].Split(' ');
+                if (start.Length != 3 || start[2] is not ("HTTP/1.0" or "HTTP/1.1"))
+                {
+                    await ReplyAsync(browserStream, "400 Bad Request", token).ConfigureAwait(false);
+                    return;
+                }
+                var connect = start[0].Equals("CONNECT", StringComparison.Ordinal);
+                if (!ValidTarget(start[1], connect))
+                {
+                    await ReplyAsync(browserStream, "400 Bad Request", token).ConfigureAwait(false);
+                    return;
+                }
+
+                await gateway.ConnectAsync(endpoint.Host, endpoint.Port, deadline).ConfigureAwait(false);
+                await using var gatewayNetwork = gateway.GetStream();
+                await using var tls = endpoint.UseTls ? new SslStream(gatewayNetwork) : null;
+                if (tls is not null)
+                    await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                    {
+                        TargetHost = endpoint.Host
+                    }, deadline).ConfigureAwait(false);
+                Stream upstream = tls is null ? gatewayNetwork : tls;
+                var forwarded = connect
+                    ? $"CONNECT {start[1]} HTTP/1.1\r\nHost: {start[1]}\r\nProxy-Authorization: Basic {authorization}\r\n\r\n"
+                    : RewriteRequest(lines);
+                await upstream.WriteAsync(HeaderEncoding.GetBytes(forwarded), deadline).ConfigureAwait(false);
+
+                if (connect)
+                {
+                    var response = await ReadHeaderAsync(upstream, deadline).ConfigureAwait(false);
+                    var status = response?.Text.Split("\r\n", 2)[0].Split(' ', 3);
+                    if (response is null || status is not { Length: >= 2 } ||
+                        status[0] is not ("HTTP/1.0" or "HTTP/1.1") || status[1].Length != 3 ||
+                        !int.TryParse(status[1], out var code) || code is < 200 or >= 300)
+                    {
+                        await ReplyAsync(browserStream, status is { Length: >= 2 } && status[1] == "407"
+                            ? "502 Proxy Authentication Failed" : "502 Upstream Tunnel Failed", token).ConfigureAwait(false);
+                        return;
+                    }
+                    replyStarted = true;
+                    await browserStream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), deadline)
+                        .ConfigureAwait(false);
+                    await browserStream.WriteAsync(response.Value.Trailing, deadline).ConfigureAwait(false);
+                }
+                await upstream.WriteAsync(request.Value.Trailing, deadline).ConfigureAwait(false);
+                replyStarted = true;
+
+                using var relayFinished = CancellationTokenSource.CreateLinkedTokenSource(token);
+                var upload = browserStream.CopyToAsync(upstream, relayFinished.Token);
+                var download = upstream.CopyToAsync(browserStream, relayFinished.Token);
+                if (await Task.WhenAny(upload, download).ConfigureAwait(false) == upload && upload.IsCompletedSuccessfully)
+                {
+                    if (tls is null)
+                        gateway.Client.Shutdown(SocketShutdown.Send);
+                    else
+                        await tls.ShutdownAsync().WaitAsync(token).ConfigureAwait(false);
+                    await download.ConfigureAwait(false);
+                }
+                relayFinished.Cancel();
+                await Task.WhenAll(upload, download).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is IOException or SocketException or
+                OperationCanceledException or FormatException or System.Security.Authentication.AuthenticationException)
+            {
+                if (!replyStarted && !token.IsCancellationRequested)
+                {
+                    try { await ReplyAsync(browserStream, "502 Proxy Connection Failed", token).ConfigureAwait(false); }
+                    catch (Exception failure) when (failure is IOException or OperationCanceledException) { }
+                }
+            }
+        }
+    }
+
+    private static bool ValidTarget(string target, bool connect)
+    {
+        if (target.Any(char.IsControl) || target.Contains('\\'))
+            return false;
+        if (!connect)
+            return Uri.TryCreate(target, UriKind.Absolute, out var url) && url.Scheme == "http" &&
+                url.Host.Length > 0 && url.UserInfo.Length == 0 && url.Fragment.Length == 0;
+
+        var separator = target.LastIndexOf(':');
+        return separator > 0 && Uri.CheckHostName(target[..separator]) != UriHostNameType.Unknown &&
+            int.TryParse(target[(separator + 1)..], out var port) && port is > 0 and <= 65535;
+    }
+
+    private string RewriteRequest(string[] lines)
+    {
+        var headers = lines.Skip(1).Select(line => line.Split(':', 2)).ToArray();
+        if (headers.Any(header => header.Length != 2 || header[0].Length == 0 ||
+            header[0].Any(value => !char.IsAsciiLetterOrDigit(value) && !"!#$%&'*+-.^_`|~".Contains(value)) ||
+            header[1].Any(value => char.IsControl(value) && value != '\t')))
+            throw new FormatException("Invalid proxy request header.");
+
+        var dropped = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Connection", "Proxy-Connection", "Proxy-Authorization", "Keep-Alive", "Upgrade", "TE"
+        };
+        foreach (var header in headers.Where(header => dropped.Contains(header[0]) &&
+            (header[0].Equals("Connection", StringComparison.OrdinalIgnoreCase) ||
+             header[0].Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase))))
+            dropped.UnionWith(header[1].Split(',').Select(value => value.Trim()));
+        if (dropped.Contains("Host") || dropped.Contains("Transfer-Encoding") || dropped.Contains("Content-Length"))
+            throw new FormatException("Invalid connection header.");
+
+        var builder = new StringBuilder().Append(lines[0]).Append("\r\n");
+        foreach (var header in headers.Where(header => !dropped.Contains(header[0])))
+            builder.Append(header[0]).Append(':').Append(header[1]).Append("\r\n");
+        return builder.Append("Connection: close\r\nProxy-Authorization: Basic ")
+            .Append(authorization).Append("\r\n\r\n").ToString();
+    }
+
+    private static async Task<(string Text, byte[] Trailing)?> ReadHeaderAsync(Stream stream, CancellationToken token)
+    {
+        const int limit = 64 * 1024;
+        var buffer = new byte[limit];
+        var length = 0;
+        while (length < limit)
+        {
+            var count = await stream.ReadAsync(buffer.AsMemory(length, Math.Min(4096, limit - length)), token)
+                .ConfigureAwait(false);
+            if (count == 0)
+                return length == 0 ? null : throw new IOException("Incomplete proxy header.");
+            var offset = Math.Max(0, length - 3);
+            length += count;
+            var end = buffer.AsSpan(offset, length - offset).IndexOf(HeaderEnd);
+            if (end >= 0)
+                return (HeaderEncoding.GetString(buffer, 0, offset + end), buffer[(offset + end + 4)..length]);
+        }
+        throw new IOException("Proxy header exceeded the size limit.");
+    }
+
+    private static Task ReplyAsync(Stream stream, string status, CancellationToken token) =>
+        stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"), token)
+            .AsTask();
+
+    public async ValueTask DisposeAsync()
+    {
+        await shutdown.CancelAsync().ConfigureAwait(false);
+        listener.Stop();
+        await acceptLoop.ConfigureAwait(false);
+        await Task.WhenAll(clients.Values).ConfigureAwait(false);
+        shutdown.Dispose();
+    }
+}

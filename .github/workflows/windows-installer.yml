@@ -1,0 +1,51 @@
+name: Windows installer
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Test proxy relay
+        run: dotnet run --project tests/ProxySmoke -c Release
+      - name: Install Inno Setup compiler
+        shell: pwsh
+        run: |
+          $download = Join-Path $env:RUNNER_TEMP 'innosetup-6.5.4.exe'
+          $compiler = Join-Path $env:RUNNER_TEMP 'InnoSetup'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_5_4/innosetup-6.5.4.exe' -OutFile $download
+          $expected = 'FA73BF47A4DA250D185D07561C2BFDA387E5E20DB77E4570004CF6A133CC10B1'
+          if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $expected) {
+            throw 'Inno Setup checksum did not match.'
+          }
+          $install = Start-Process -FilePath $download -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=`"$compiler`""
+          ) -WindowStyle Hidden -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Inno Setup exited with code $($install.ExitCode)." }
+          "INNO_COMPILER=$(Join-Path $compiler 'ISCC.exe')" >> $env:GITHUB_ENV
+      - name: Build Setup.exe
+        shell: pwsh
+        run: ./installer/Build-Windows.ps1 -CompilerPath $env:INNO_COMPILER
+      - name: Install, launch and uninstall
+        shell: pwsh
+        run: ./installer/Test-Installer.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Geonode-Chrome-Proxy-Manager-Windows-x64
+          path: |
+            artifacts/Setup.exe
+            artifacts/SHA256SUMS.txt
+          if-no-files-found: error
