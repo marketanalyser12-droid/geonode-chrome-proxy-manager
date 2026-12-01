@@ -1,0 +1,29 @@
+name: Chrome extension
+on:
+  push:
+    paths: ['extension/**', 'tests/extension/**', '.github/workflows/chrome-extension.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Chromium test browser
+        run: |
+          npm install --no-save playwright@1.55.1
+          npx playwright install --with-deps chromium
+      - name: Verify tab refresh and both timers through authenticated HTTPS tunnels
+        run: node tests/extension/browser.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Geonode-Tab-Rotation
+          path: extension/
+          if-no-files-found: error

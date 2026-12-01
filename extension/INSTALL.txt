@@ -1,0 +1,27 @@
+Geonode Tab Rotation · Chrome 118+
+
+ইনস্টল
+ZIP Extract করুন। Chrome-এ chrome://extensions খুলুন। Developer mode চালু করে
+Load unpacked চাপুন। manifest.json যে ফোল্ডারে আছে, সেটি বাছুন।
+
+ব্যবহার
+১. Geonode dashboard-এ Residential / HTTP-HTTPS / Rotating বেছে endpoint নিন।
+   Dashboard-এ আপনার জন্য চালু থাকা অন্তত দুইটি rotating port দিন। Residential-এর
+   সাধারণ range 9000–9010। একই hostname ও credentials দুই port-এই কাজ করতে হবে।
+২. স্বাভাবিক Chrome-এ একটি HTTP/HTTPS পেজ খুলে extension আইকন চাপুন। Desktop
+   manager থেকে খোলা Chrome session-এর বদলে একটি আলাদা Chrome profile ব্যবহার করতে পারেন।
+৩. Proxy URL-এর scheme অনুযায়ী http:// বা https:// বাছুন। অ্যাকাউন্টের proxy
+   username ও password extension-এ লিখুন। http:// হলে Chrome থেকে proxy পর্যন্ত
+   authentication এনক্রিপ্ট করা হয় না। Password শুধু চলতি সেশনের মেমরিতে থাকে।
+৪. পেজ লোড / রিফ্রেশ, এক মিনিট বা তিন সেকেন্ড বেছে Start চাপুন। Chrome-এর
+   debugging বারটি এই ট্যাবের অনুরোধ নিয়ন্ত্রণের অনুমতি দেখায়। Cancel করলে সেশন থামবে।
+৫. “এই ট্যাবে IP দেখুন” চাপলে নির্বাচিত পেজের জায়গায় ipify-এর HTTPS ফল খুলবে।
+   রিফ্রেশ করুন বা টাইমারের জন্য অপেক্ষা করুন। পরপর দুইটি ফল একই হলে extension
+   “আগের মতোই” দেখাবে। নতুন proxy port-এও Geonode একই exit IP দিতে পারে।
+
+রিফ্রেশ মোডে নির্বাচিত ট্যাবের প্রধান GET পেজটি নেটওয়ার্কে যাওয়ার আগে port বদলায়।
+টাইমারে পেজটি নতুন GET অনুরোধে খোলে। পেজ তখনও লোড হলে সেই tick বাদ যায়।
+ঘুমন্ত কম্পিউটার বা স্থগিত Chrome-এ সময় পিছোতে পারে। চলমান ফর্ম বা অসমাপ্ত
+কাজ আছে এমন ট্যাবে টাইমার চালালে পেজ রিলোডে সেই কাজ হারাতে পারেন।
+Chrome proxy সেটিং একই সাধারণ profile-এর সব ট্যাবের জন্য প্রযোজ্য। Stop করলে
+extension তার proxy সেটিং ছেড়ে দেয়। Incognito ও chrome:// পেজে Start চলে না।

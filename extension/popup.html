@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="bn">
+<meta charset="utf-8">
+<title>Geonode Tab Rotation</title>
+<link rel="stylesheet" href="popup.css">
+<main>
+  <h1>Geonode Tab Rotation</h1>
+  <p>এই Chrome প্রোফাইলের proxy বদলাবে। রিফ্রেশ ও টাইমার শুধু যে ট্যাবে Start চাপবেন, সেটিতে কাজ করবে।</p>
+  <form id="settings">
+    <label>Proxy hostname<input id="host" required value="proxy.geonode.io" spellcheck="false"></label>
+    <label>Rotating ports<input id="ports" required value="9000-9010" aria-describedby="portsHelp"></label>
+    <small id="portsHelp">Dashboard-এ অনুমোদিত অন্তত দুইটি port দিন। যেমন 9000-9001 বা 9000,9002।</small>
+    <label>Dashboard proxy URL<select id="scheme"><option value="http">http://</option><option value="https">https://</option></select></label>
+    <label>Proxy username<input id="username" required autocomplete="off" spellcheck="false"></label>
+    <label>Proxy password<input id="password" type="password" required autocomplete="off"></label>
+    <label>কখন বদলাবে<select id="mode">
+      <option value="refresh">প্রতি পেজ লোড / রিফ্রেশে</option>
+      <option value="60">প্রতি ১ মিনিটে</option>
+      <option value="3">প্রতি ৩ সেকেন্ডে</option>
+    </select></label>
+    <button id="start" type="submit">এই ট্যাবে Start</button>
+  </form>
+  <section id="running" hidden>
+    <p id="route"></p>
+    <button id="verify">এই ট্যাবে IP দেখুন</button>
+    <button id="stop">Stop</button>
+  </section>
+  <output id="result" aria-live="polite"></output>
+  <p id="error" role="alert"></p>
+</main>
+<script src="popup.js"></script>
+</html>

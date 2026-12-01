@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "118",
+  "name": "Geonode Tab Rotation",
+  "version": "1.0.0",
+  "description": "Rotate the Chrome proxy when the selected tab loads or on a timer. Verify the exit IP in that tab.",
+  "permissions": ["proxy", "debugger", "storage", "tabs", "webRequest", "webRequestAuthProvider"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": {"service_worker": "worker.js"},
+  "action": {"default_popup": "popup.html", "default_title": "Geonode Tab Rotation"},
+  "content_scripts": [{
+    "matches": ["https://api.ipify.org/*"],
+    "js": ["read-ip.js"],
+    "run_at": "document_idle"
+  }]
+}
