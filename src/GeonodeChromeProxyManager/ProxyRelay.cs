@@ -28,6 +28,8 @@ internal sealed class ProxyRelay : IAsyncDisposable
     }
 
     public int Port { get; }
+    private string? lastFailure;
+    public string? LastFailure => Volatile.Read(ref lastFailure);
 
     private async Task AcceptAsync()
     {
@@ -55,6 +57,8 @@ internal sealed class ProxyRelay : IAsyncDisposable
         {
             var browserStream = browser.GetStream();
             var replyStarted = false;
+            string? destination = null;
+            var stage = "connecting to the proxy gateway";
             try
             {
                 handshake.CancelAfter(TimeSpan.FromSeconds(20));
@@ -76,14 +80,21 @@ internal sealed class ProxyRelay : IAsyncDisposable
                     return;
                 }
 
+                if (connect)
+                    destination = start[1];
+                handshake.CancelAfter(TimeSpan.FromSeconds(20));
                 await gateway.ConnectAsync(endpoint.Host, endpoint.Port, deadline).ConfigureAwait(false);
                 await using var gatewayNetwork = gateway.GetStream();
                 await using var tls = endpoint.UseTls ? new SslStream(gatewayNetwork) : null;
                 if (tls is not null)
+                {
+                    stage = "negotiating TLS with the proxy gateway";
                     await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
                     {
                         TargetHost = endpoint.Host
                     }, deadline).ConfigureAwait(false);
+                }
+                stage = "requesting a tunnel from the proxy gateway";
                 Stream upstream = tls is null ? gatewayNetwork : tls;
                 var forwarded = connect
                     ? $"CONNECT {start[1]} HTTP/1.1\r\nHost: {start[1]}\r\nProxy-Authorization: Basic {authorization}\r\n\r\n"
@@ -93,12 +104,19 @@ internal sealed class ProxyRelay : IAsyncDisposable
                 if (connect)
                 {
                     var response = await ReadHeaderAsync(upstream, deadline).ConfigureAwait(false);
-                    var status = response?.Text.Split("\r\n", 2)[0].Split(' ', 3);
+                    var status = response?.Text.Split("\r\n", 2)[0].Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
                     if (response is null || status is not { Length: >= 2 } ||
                         status[0] is not ("HTTP/1.0" or "HTTP/1.1") || status[1].Length != 3 ||
-                        !int.TryParse(status[1], out var code) || code is < 200 or >= 300)
+                        !status[1].All(char.IsAsciiDigit) || !int.TryParse(status[1], out var code))
                     {
-                        await ReplyAsync(browserStream, status is { Length: >= 2 } && status[1] == "407"
+                        Volatile.Write(ref lastFailure, $"{destination} — Invalid proxy response. Check the endpoint protocol and port.");
+                        await ReplyAsync(browserStream, "502 Upstream Tunnel Failed", token).ConfigureAwait(false);
+                        return;
+                    }
+                    if (code is < 200 or >= 300)
+                    {
+                        Volatile.Write(ref lastFailure, $"{destination} — HTTP {code}. {ExplainStatus(code)}");
+                        await ReplyAsync(browserStream, code == 407
                             ? "502 Proxy Authentication Failed" : "502 Upstream Tunnel Failed", token).ConfigureAwait(false);
                         return;
                     }
@@ -129,12 +147,38 @@ internal sealed class ProxyRelay : IAsyncDisposable
             {
                 if (!replyStarted && !token.IsCancellationRequested)
                 {
+                    if (destination is not null)
+                    {
+                        var reason = error switch
+                        {
+                            OperationCanceledException => "Timed out.",
+                            SocketException { SocketErrorCode: SocketError.HostNotFound or SocketError.NoData or SocketError.TryAgain }
+                                => "DNS lookup failed. Check the proxy hostname.",
+                            SocketException { SocketErrorCode: SocketError.ConnectionRefused }
+                                => "Connection refused. Check the proxy hostname and port.",
+                            System.Security.Authentication.AuthenticationException => "Check the gateway protocol and certificate.",
+                            _ => "Check the dashboard hostname, port and HTTP/HTTPS transport."
+                        };
+                        Volatile.Write(ref lastFailure, $"{destination} — Failed while {stage}. {reason}");
+                    }
                     try { await ReplyAsync(browserStream, "502 Proxy Connection Failed", token).ConfigureAwait(false); }
                     catch (Exception failure) when (failure is IOException or OperationCanceledException) { }
                 }
             }
         }
     }
+
+    private static string ExplainStatus(int code) => code switch
+    {
+        403 => "Check the options in your dashboard proxy username.",
+        407 => "Check the proxy credentials and account authentication settings.",
+        411 => "Check your account status with Geonode.",
+        464 => "Geonode policy restricts this destination.",
+        465 => "No proxy matches the selected location or targeting options.",
+        466 or 467 => "Check the account or session bandwidth limit.",
+        468 => "This destination is on the account block list.",
+        _ => "The proxy gateway declined the tunnel."
+    };
 
     private static bool ValidTarget(string target, bool connect)
     {

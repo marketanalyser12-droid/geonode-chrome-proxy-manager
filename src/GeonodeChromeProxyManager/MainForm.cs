@@ -29,16 +29,22 @@ internal sealed class MainForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Segoe UI", 10);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(550, 390);
-        MinimumSize = new Size(510, 425);
-        transport.Items.AddRange(["HTTP", "HTTPS (TLS to proxy)"]);
+        ClientSize = new Size(550, 470);
+        MinimumSize = new Size(510, 505);
+        transport.Items.AddRange(["HTTP (http:// proxy URL)", "HTTPS (https:// proxy URL)"]);
         transport.SelectedIndex = 0;
         host.MaxLength = 253;
 
-        var table = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Padding = new Padding(22) };
+        var viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+        Controls.Add(viewport);
+        var table = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2, Padding = new Padding(22)
+        };
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 115));
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        Controls.Add(table);
+        viewport.Controls.Add(table);
         AddWide(new Label
         {
             Text = "Geonode Chrome Proxy Manager",
@@ -76,6 +82,8 @@ internal sealed class MainForm : Form
         {
             if (!busy && browser?.HasExited == true)
                 await RunAsync(() => DisconnectAsync("Chrome closed"));
+            else if (relay?.LastFailure is string failure)
+                status.Text = $"Last Chrome tunnel failure: {failure}";
         };
         browserMonitor.Start();
 
@@ -138,18 +146,19 @@ internal sealed class MainForm : Form
 
     private async Task CheckIpAsync()
     {
+        // Keep Chrome background requests from overwriting the result of this specific check.
+        var endpoint = ReadEndpoint();
+        await using var probe = new ProxyRelay(endpoint);
         ip.Text = "Checking the proxy through ipify…";
         try
         {
-            await using var temporary = relay is null ? new ProxyRelay(ReadEndpoint()) : null;
-            var proxyPort = (relay ?? temporary!).Port;
             using var handler = new HttpClientHandler
             {
-                Proxy = new WebProxy($"http://127.0.0.1:{proxyPort}"),
+                Proxy = new WebProxy($"http://127.0.0.1:{probe.Port}"),
                 AllowAutoRedirect = false,
                 UseCookies = false
             };
-            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
             var result = await client.GetFromJsonAsync<Dictionary<string, string>>("https://api.ipify.org?format=json");
             ip.Text = result is not null && result.TryGetValue("ip", out var address) &&
                 IPAddress.TryParse(address, out var verified) ? $"Proxy IP for this request: {verified}" :
@@ -157,12 +166,11 @@ internal sealed class MainForm : Form
         }
         catch (HttpRequestException error)
         {
-            var detail = error.Message;
-            ip.Text = detail.Contains("Proxy Authentication Failed", StringComparison.OrdinalIgnoreCase)
-                ? "Proxy rejected the credentials. Check the dashboard username and password."
-                : "IP check failed. Verify the endpoint, transport, credentials, and network.";
+            ip.Text = probe.LastFailure ?? (error.StatusCode is { } code
+                ? $"The IP check service returned HTTP {(int)code}."
+                : "The IP check could not complete the HTTPS request to ipify.");
         }
-        catch (OperationCanceledException) { ip.Text = "The IP check timed out."; }
+        catch (OperationCanceledException) { ip.Text = probe.LastFailure ?? "The IP check timed out."; }
         catch (System.Text.Json.JsonException) { ip.Text = "The IP check returned an unexpected response."; }
     }
 
