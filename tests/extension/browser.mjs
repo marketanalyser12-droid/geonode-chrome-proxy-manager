@@ -31,20 +31,23 @@ const challenge = 'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authentic
 let context, relay;
 try {
   const local = await listen(http.createServer((req, res) => res.end("Start here")));
-  const origins = [];
-  let tunnels = 0, sticky = false;
-  for (const ip of ["192.0.2.10", "192.0.2.11"]) {
-    origins.push(await listen(https.createServer({key, cert}, (req, res) => {
-      res.writeHead(200, {"Content-Type": "application/json", "Cache-Control": "public, max-age=300"});
-      res.end(JSON.stringify({ip}));
-    })));
-  }
+  let tunnels = 0, assignments = 0, sticky = false;
+  const exits = new WeakMap();
+  const origin = await listen(https.createServer({key, cert}, (req, res) => {
+    if (!exits.has(req.socket)) {
+      exits.set(req.socket, sticky ? "192.0.2.10" : "192.0.2." + (10 + assignments % 2));
+      assignments++;
+    }
+    const ip = exits.get(req.socket);
+    console.log("Fixture response", {ip, tunnels, assignments});
+    res.writeHead(200, {"Content-Type": "application/json", "Cache-Control": "public, max-age=300"});
+    res.end(JSON.stringify({ip}));
+  }));
   const gateway = http.createServer((req, res) => { res.writeHead(403); res.end(); });
   gateway.on("connect", (req, socket, head) => {
     socket.on("error", () => {});
     if (req.url !== "api.ipify.org:443") return socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
     if (req.headers["proxy-authorization"] !== expected) return socket.end(challenge);
-    const origin = origins[sticky ? 0 : tunnels % origins.length];
     tunnels++;
     const upstream = net.connect(origin, "127.0.0.1", () => {
       socket.write("HTTP/1.1 200 Connection established\r\n\r\n");
@@ -83,7 +86,11 @@ try {
     await ui.waitForFunction(previous => {
       const text = document.getElementById("result").textContent;
       return /192\.0\.2\.(10|11)/.test(text) && (!previous || !text.includes(previous));
-    }, differentFrom, {timeout});
+    }, differentFrom, {timeout}).catch(async error => {
+      console.log("Tab result", page.url(), (await page.locator("body").innerText()).slice(0, 300));
+      console.log("Manager state", await action("status"));
+      throw error;
+    });
     const ip = (await ui.locator("#result").innerText()).match(/192\.0\.2\.\d+/)[0];
     assert.ok((await page.locator("body").innerText()).includes(ip), "IP must also appear in the actual browser tab");
     return ip;
