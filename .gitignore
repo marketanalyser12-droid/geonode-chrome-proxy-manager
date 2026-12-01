@@ -1,0 +1,9 @@
+**/bin/
+**/obj/
+artifacts/
+.vs/
+*.user
+.env
+.env.*
+*.pfx
+*.p12
