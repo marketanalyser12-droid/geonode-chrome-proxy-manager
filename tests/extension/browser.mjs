@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import {execFileSync} from "node:child_process";
+import {createInterface} from "node:readline";
+import {execFileSync, spawn} from "node:child_process";
 import {mkdtempSync, readFileSync} from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -27,35 +28,44 @@ async function listen(server) {
 const password = crypto.randomUUID();
 const expected = "Basic " + Buffer.from("fixture:" + password).toString("base64");
 const challenge = 'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="fixture"\r\nContent-Length: 0\r\n\r\n';
-let context;
+let context, relay;
 try {
   const local = await listen(http.createServer((req, res) => res.end("Start here")));
-  const ports = [];
+  const origins = [];
+  let tunnels = 0, sticky = false;
   for (const ip of ["192.0.2.10", "192.0.2.11"]) {
-    const origin = await listen(https.createServer({key, cert}, (req, res) => {
+    origins.push(await listen(https.createServer({key, cert}, (req, res) => {
       res.writeHead(200, {"Content-Type": "application/json", "Cache-Control": "public, max-age=300"});
       res.end(JSON.stringify({ip}));
-    }));
-    const gateway = http.createServer((req, res) => { res.writeHead(403); res.end(); });
-    gateway.on("connect", (req, socket, head) => {
-      socket.on("error", () => {});
-      if (req.url !== "api.ipify.org:443") return socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
-      if (req.headers["proxy-authorization"] !== expected) return socket.end(challenge);
-      const upstream = net.connect(origin, "127.0.0.1", () => {
-        socket.write("HTTP/1.1 200 Connection established\r\n\r\n");
-        if (head.length) upstream.write(head);
-        socket.pipe(upstream).pipe(socket);
-      });
-      upstream.on("error", () => socket.destroy());
-      socket.on("close", () => upstream.destroy());
-    });
-    ports.push(await listen(gateway));
+    })));
   }
+  const gateway = http.createServer((req, res) => { res.writeHead(403); res.end(); });
+  gateway.on("connect", (req, socket, head) => {
+    socket.on("error", () => {});
+    if (req.url !== "api.ipify.org:443") return socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+    if (req.headers["proxy-authorization"] !== expected) return socket.end(challenge);
+    const origin = origins[sticky ? 0 : tunnels % origins.length];
+    tunnels++;
+    const upstream = net.connect(origin, "127.0.0.1", () => {
+      socket.write("HTTP/1.1 200 Connection established\r\n\r\n");
+      if (head.length) upstream.write(head);
+      socket.pipe(upstream).pipe(socket);
+    });
+    upstream.on("error", () => socket.destroy());
+    socket.on("close", () => upstream.destroy());
+  });
+  const upstreamPort = await listen(gateway);
+  relay = spawn("dotnet", ["tests/extension/relay/bin/Release/net8.0/Relay.dll", String(upstreamPort)],
+    {stdio: ["pipe", "pipe", "inherit"]});
+  relay.stdin.write(password + "\n");
+  const reader = createInterface({input: relay.stdout});
+  const relayPort = (await reader[Symbol.asyncIterator]().next()).value;
+  assert.ok(Number(relayPort) > 0);
   const extension = path.resolve("extension");
   context = await chromium.launchPersistentContext(path.join(fixture, "profile"), {
     channel: "chromium", headless: true,
     args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`,
-      `--ignore-certificate-errors-spki-list=${spki}`, "--disable-background-networking"]
+      `--ignore-certificate-errors-spki-list=${spki}`, "--disable-background-networking", `--proxy-server=http://127.0.0.1:${relayPort}`]
   });
   const worker = context.serviceWorkers()[0] || await context.waitForEvent("serviceworker");
   const page = await context.newPage();
@@ -78,24 +88,36 @@ try {
     assert.ok((await page.locator("body").innerText()).includes(ip), "IP must also appear in the actual browser tab");
     return ip;
   }
+  assert.equal(await ui.locator("input").count(), 0, "no account or proxy inputs");
+  await action("start", {tabId, mode: "manual"});
+  await ui.locator("#verify").click();
+  let last = await waitForIP();
+  await ui.locator("#rotate").click();
+  last = await waitForIP(last);
+  console.log("PASS manual rotation via same upstream port and credentials");
   for (const mode of ["refresh", "3", "60"]) {
-    await action("start", {tabId, config: {host: "127.0.0.1", ports: ports.join(","),
-      scheme: "http", username: "fixture", password, mode}});
-    await action("verify");
-    const initial = await waitForIP();
+    await ui.locator("#mode").selectOption(mode);
+    await ui.waitForFunction(async m => (await chrome.storage.session.get("view")).view.mode === m, mode);
     if (mode === "refresh") await page.reload();
-    await waitForIP(initial, mode === "60" ? 80000 : 20000);
-    if (mode === "refresh") {
-      await page.reload();
-      await waitForIP(initial.endsWith("10") ? "192.0.2.11" : "192.0.2.10");
-    }
-    await action("stop");
-    assert.notEqual(await ui.evaluate(async () => (await chrome.proxy.settings.get({incognito: false})).levelOfControl),
-      "controlled_by_this_extension");
-    console.log(`PASS ${mode}: same-tab HTTPS response changed via authenticated proxy, Stop released settings`);
-    await page.goto(seedUrl);
+    last = await waitForIP(last, mode === "60" ? 80000 : 20000);
+    console.log(`PASS ${mode}: real same-tab HTTPS response changed in the same session`);
   }
+  await ui.locator("#mode").selectOption("manual");
+  await ui.waitForFunction(async () => (await chrome.storage.session.get("view")).view.mode === "manual");
+  sticky = true;
+  for (let i = 0; i < 2; i++) {
+    const before = tunnels;
+    const seen = page.waitForResponse(response => response.url().startsWith("https://api.ipify.org/"));
+    await ui.locator("#rotate").click();
+    await seen;
+    assert.ok(tunnels > before);
+    await ui.waitForFunction(() => document.getElementById("result").textContent.includes("192.0.2.10"));
+  }
+  await ui.waitForFunction(() => document.getElementById("result").textContent.includes("আগের মতোই"));
+  await ui.locator("#stop").click();
+  console.log("PASS sticky provider repeats the same IP and the UI reports it");
 } finally {
   await context?.close();
+  relay?.stdin.end("\n");
   for (const server of servers) server.close();
 }

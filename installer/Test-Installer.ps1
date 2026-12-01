@@ -22,7 +22,7 @@ try {
         "/DIR=`"$target`"", "/LOG=`"$TestRoot\install.log`""
     ) -WindowStyle Hidden -Wait -PassThru
     if ($install.ExitCode -ne 0) { throw "Installer exited with code $($install.ExitCode)." }
-    foreach ($file in @($appPath, (Join-Path $target 'coreclr.dll'), $uninstaller)) {
+    foreach ($file in @($appPath, (Join-Path $target 'coreclr.dll'), (Join-Path $target 'Chrome extension/manifest.json'), $uninstaller)) {
         if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Installed file missing: $file" }
     }
     if (!(Test-Path -LiteralPath $registryInno)) { throw 'Uninstall registration missing.' }

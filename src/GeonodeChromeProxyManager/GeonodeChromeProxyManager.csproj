@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>GeonodeChromeProxyManager</AssemblyName>
-    <Version>0.1.1</Version>
+    <Version>0.1.2</Version>
     <Company>Geonode Chrome Proxy Manager contributors</Company>
     <Product>Geonode Chrome Proxy Manager</Product>
   </PropertyGroup>

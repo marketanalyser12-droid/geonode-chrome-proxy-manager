@@ -1,7 +1,7 @@
 name: Chrome extension
 on:
   push:
-    paths: ['extension/**', 'tests/extension/**', '.github/workflows/chrome-extension.yml']
+    paths: ['extension/**', 'tests/extension/**', 'src/GeonodeChromeProxyManager/ProxyRelay.cs', '.github/workflows/chrome-extension.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -16,6 +16,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - run: dotnet build tests/extension/relay -c Release
       - name: Install Chromium test browser
         run: |
           npm install --no-save playwright@1.55.1

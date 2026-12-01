@@ -1,60 +1,41 @@
 let current;
 let timer;
-let ticking = false;
 let queue = Promise.resolve();
-const attempted = new Set();
 const target = s => ({tabId: s.tabId});
 const debug = (s, method, params = {}) => chrome.debugger.sendCommand(target(s), method, params);
 const saveView = view => chrome.storage.session.set({view});
+const validMode = mode => ["manual", "refresh", "3", "60"].includes(mode);
 
-function parseConfig(input) {
-  const host = input.host.trim().toLowerCase();
-  if (!/^[a-z0-9.-]+$/.test(host) || host.length > 253 ||
-      host.split(".").some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)))
-    throw new Error("Dashboard-এর proxy hostname বা IPv4 দিন।");
-  if (!["http", "https"].includes(input.scheme) || !["refresh", "60", "3"].includes(input.mode))
-    throw new Error("Proxy protocol বা rotation mode ঠিক করুন।");
-  if (!input.username.trim() || !input.password || /[:\r\n]/.test(input.username) || /[\r\n]/.test(input.password))
-    throw new Error("Dashboard-এর proxy username ও password দিন।");
-  if (/-(?:session|lifetime)-/i.test(input.username))
-    throw new Error("এটি Sticky username। Dashboard-এ Rotating বেছে নতুন username কপি করুন।");
-  const ports = new Set();
-  for (const part of input.ports.split(",")) {
-    const match = /^(\d{1,5})(?:-(\d{1,5}))?$/.exec(part.trim());
-    if (!match) throw new Error("Port list বা range ঠিক করুন।");
-    const first = Number(match[1]), last = Number(match[2] || match[1]);
-    if (!first || last > 65535 || last < first || last - first > 31)
-      throw new Error("Port range সঠিক হতে হবে, সর্বোচ্চ ৩২টি port।");
-    for (let port = first; port <= last; port++) ports.add(port);
-  }
-  if (ports.size < 2 || ports.size > 32) throw new Error("২ থেকে ৩২টি আলাদা Rotating port দিন।");
-  return {host, ports: [...ports], scheme: input.scheme, mode: input.mode,
-    username: input.username.trim(), password: input.password};
+async function manager(operation, url) {
+  const headers = {"X-Geonode-Control": "1"};
+  if (url) headers["X-Geonode-Target"] = url.hostname + ":" + (url.port || (url.protocol === "https:" ? "443" : "80"));
+  try {
+    const response = await fetch("http://geonode-control.invalid/" + operation, {
+      method: "POST", headers, cache: "no-store", redirect: "error", credentials: "omit",
+      signal: AbortSignal.timeout(5000)
+    });
+    if (response.status === 204 && response.headers.get("X-Geonode-Manager") === "1") return;
+  } catch { /* Outside the managed profile the reserved domain does not resolve. */ }
+  throw new Error("Manager v0.1.2 থেকে Open Chrome চাপুন। সেই Chrome উইন্ডোতেই এক্সটেনশনটি ব্যবহার করুন।");
 }
 
 async function publish(s) {
-  if (s === current) await saveView({active: true, tabId: s.tabId, port: s.ports[s.index],
-    notice: s.notice, ip: s.ip, same: s.same});
+  if (s === current) await saveView({active: true, mode: s.mode, nextAt: s.nextAt,
+    notice: s.notice, ip: s.ip, same: s.same, tabId: s.tabId});
 }
 
 async function stop(notice = "") {
   const s = current;
   current = undefined;
   clearInterval(timer);
-  attempted.clear();
-  try {
-    await chrome.proxy.settings.clear({scope: "regular"});
-  } finally {
-    if (s?.attached) await chrome.debugger.detach(target(s)).catch(() => {});
-    await saveView({active: false, notice});
-  }
+  if (s?.attached) await chrome.debugger.detach(target(s)).catch(() => {});
+  await saveView({active: false, notice});
 }
 
-// Proxy settings can outlive a worker or browser restart. Credentials live only in this worker.
 const ready = (async () => {
   const {view} = await chrome.storage.session.get("view");
   if (view?.active) await chrome.debugger.detach({tabId: view.tabId}).catch(() => {});
-  await stop(view?.active ? "সেশন বন্ধ হয়েছে। আবার Start চাপুন।" : "");
+  await stop();
 })();
 function serial(fn) {
   const result = queue.then(() => ready).then(fn);
@@ -62,29 +43,51 @@ function serial(fn) {
   return result;
 }
 
-async function rotate(s) {
-  const index = (s.index + 1) % s.ports.length;
-  const singleProxy = {scheme: s.scheme, host: s.host, port: s.ports[index]};
-  await chrome.proxy.settings.set({scope: "regular", value: {mode: "fixed_servers", rules: {singleProxy}}});
-  const actual = await chrome.proxy.settings.get({incognito: false});
-  const applied = actual.value?.rules?.singleProxy;
-  if (actual.levelOfControl !== "controlled_by_this_extension" || applied?.host !== s.host ||
-      applied.port !== singleProxy.port || applied.scheme !== s.scheme)
-    throw new Error("Chrome-এর proxy অন্য সেটিং বা extension নিয়ন্ত্রণ করছে।");
-  s.index = index;
-  s.notice = "";
+async function navigate(s, url, requestFresh = false) {
+  if (requestFresh) s.requested = true;
+  // Return to the event loop so Fetch.requestPaused can run before the network request.
+  chrome.tabs.update(s.tabId, {url}).catch(e => {
+    if (current !== s) return;
+    s.requested = false;
+    s.notice = e.message;
+    publish(s).catch(() => {});
+  });
+}
+
+async function refreshTab(s, automatic) {
+  const tab = await chrome.tabs.get(s.tabId);
+  if (automatic && tab.status === "loading") return;
+  if (!/^https?:\/\//.test(tab.url || "")) throw new Error("একটি HTTP/HTTPS পেজ খুলুন।");
+  // Start a GET navigation instead of resubmitting any earlier form body.
+  await navigate(s, tab.url, true);
+}
+
+async function setMode(s, mode) {
+  if (!validMode(mode)) throw new Error("IP বদলানোর সময় বাছুন।");
+  clearInterval(timer);
+  s.mode = mode;
+  s.nextAt = null;
+  if (mode === "3" || mode === "60") {
+    const ms = Number(mode) * 1000;
+    s.nextAt = Date.now() + ms;
+    const handle = setInterval(() => serial(async () => {
+      if (current !== s || timer !== handle) return;
+      s.nextAt = Date.now() + ms;
+      await publish(s);
+      await refreshTab(s, true);
+    }).catch(e => { if (current === s) { s.notice = e.message; publish(s).catch(() => {}); } }), ms);
+    timer = handle;
+  }
   await publish(s);
 }
 
-async function start(tabId, input) {
+async function start(tabId, mode) {
   if (current) throw new Error("আগের সেশনটি Stop করুন।");
-  const config = parseConfig(input);
+  if (!validMode(mode)) throw new Error("IP বদলানোর সময় বাছুন।");
   const tab = await chrome.tabs.get(tabId);
-  if (tab.incognito || !/^https?:\/\//.test(tab.url || "")) throw new Error("সাধারণ Chrome-এ একটি HTTP/HTTPS ট্যাব খুলুন।");
-  const control = await chrome.proxy.settings.get({incognito: false});
-  if (!["controllable_by_this_extension", "controlled_by_this_extension"].includes(control.levelOfControl))
-    throw new Error("Chrome এই extension-কে proxy বদলাতে দিচ্ছে না।");
-  const s = {tabId, ...config, index: -1};
+  if (tab.incognito || !/^https?:\/\//.test(tab.url || "")) throw new Error("সাধারণ HTTP/HTTPS পেজ খুলুন।");
+  await manager("session");
+  const s = {tabId, mode};
   current = s;
   try {
     await chrome.debugger.attach(target(s), "1.3");
@@ -94,33 +97,12 @@ async function start(tabId, input) {
     await debug(s, "Network.setBypassServiceWorker", {bypass: true});
     const {frameTree} = await debug(s, "Page.getFrameTree");
     s.frameId = frameTree.frame.id;
-    await rotate(s);
-    if (s.mode === "refresh") {
-      await debug(s, "Fetch.enable", {patterns: [{urlPattern: "*", resourceType: "Document", requestStage: "Request"}]});
-    } else {
-      timer = setInterval(() => tick(s), Number(s.mode) * 1000);
-    }
+    await debug(s, "Fetch.enable", {patterns: [{urlPattern: "*", resourceType: "Document", requestStage: "Request"}]});
+    await setMode(s, mode);
   } catch (e) {
     await stop();
     throw e;
   }
-}
-
-async function tick(s) {
-  if (ticking || current !== s) return;
-  ticking = true;
-  try {
-    await serial(async () => {
-      if (current !== s) return;
-      const tab = await chrome.tabs.get(s.tabId);
-      if (tab.status === "loading" || !/^https?:\/\//.test(tab.url || "")) return;
-      await rotate(s);
-      // Navigate with GET so a timed refresh never resubmits a form body.
-      await chrome.tabs.update(s.tabId, {url: tab.url});
-    });
-  } catch (e) {
-    await serial(() => current === s && stop(e.message));
-  } finally { ticking = false; }
 }
 
 chrome.debugger.onEvent.addListener((source, method, event) => {
@@ -131,42 +113,30 @@ chrome.debugger.onEvent.addListener((source, method, event) => {
     publish(s).catch(() => {});
   }
   if (method !== "Fetch.requestPaused") return;
-  const run = async () => {
+  serial(async () => {
     if (current !== s) return;
     try {
-      if (event.frameId === s.frameId && event.request.method === "GET" && !event.redirectedRequestId &&
-          /^https?:\/\//.test(event.request.url)) await rotate(s);
+      if ((s.mode === "refresh" || s.requested) && event.frameId === s.frameId &&
+          event.request.method === "GET" && !event.redirectedRequestId && /^https?:\/\//.test(event.request.url)) {
+        s.requested = false;
+        await manager("rotate", new URL(event.request.url));
+        s.notice = "";
+        await publish(s);
+      }
       await debug(s, "Fetch.continueRequest", {requestId: event.requestId});
-    } catch (e) {
+    } catch (error) {
       await debug(s, "Fetch.failRequest", {requestId: event.requestId, errorReason: "Aborted"}).catch(() => {});
-      s.notice = e.message;
+      s.notice = error.message;
       await publish(s);
     }
-  };
-  serial(run).catch(() => {});
+  }).catch(() => {});
 });
 
 chrome.debugger.onDetach.addListener(source => {
   const s = current;
   if (s && source.tabId === s.tabId)
-    serial(() => current === s && stop("ট্যাব বা debugging সেশন বন্ধ হয়েছে।")).catch(() => {});
+    serial(() => current === s && stop("ট্যাবের সেশন বন্ধ হয়েছে।")).catch(() => {});
 });
-
-chrome.webRequest.onAuthRequired.addListener((request, respond) => {
-  const s = current;
-  if (!s || !request.isProxy || request.challenger.host.toLowerCase() !== s.host ||
-      !s.ports.includes(request.challenger.port)) return respond({});
-  if (attempted.has(request.requestId)) {
-    s.notice = "Proxy authentication ব্যর্থ। Dashboard-এর Rotating credentials দেখুন।";
-    publish(s).catch(() => {});
-    return respond({cancel: true});
-  }
-  attempted.add(request.requestId);
-  respond({authCredentials: {username: s.username, password: s.password}});
-}, {urls: ["<all_urls>"]}, ["asyncBlocking"]);
-const forget = r => attempted.delete(r.requestId);
-chrome.webRequest.onCompleted.addListener(forget, {urls: ["<all_urls>"]});
-chrome.webRequest.onErrorOccurred.addListener(forget, {urls: ["<all_urls>"]});
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (sender.id !== chrome.runtime.id) return;
@@ -183,17 +153,14 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   }
   if (sender.url !== chrome.runtime.getURL("popup.html")) return;
   serial(async () => {
-    switch (msg.type) {
-      case "start": return start(msg.tabId, msg.config);
-      case "stop": return stop();
-      case "status": return (await chrome.storage.session.get("view")).view;
-      case "verify":
-        if (!current) throw new Error("আগে Start চাপুন।");
-        chrome.tabs.update(current.tabId, {url: "https://api.ipify.org/?format=json"})
-          .catch(e => { if (current) { current.notice = e.message; publish(current).catch(() => {}); } });
-        return;
-      default: throw new Error("Unknown action");
-    }
+    if (msg.type === "start") return start(msg.tabId, msg.mode);
+    if (msg.type === "stop") return stop();
+    if (msg.type === "status") return (await chrome.storage.session.get("view")).view;
+    if (!current) throw new Error("আগে Start চাপুন।");
+    if (msg.type === "mode") return setMode(current, msg.mode);
+    if (msg.type === "rotateNow") return refreshTab(current, false);
+    if (msg.type === "verify") return navigate(current, "https://api.ipify.org/?format=json");
+    throw new Error("Unknown action");
   }).then(value => reply({ok: true, value}), e => reply({ok: false, error: e.message}));
   return true;
 });

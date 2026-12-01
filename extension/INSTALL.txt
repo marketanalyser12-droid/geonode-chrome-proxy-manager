@@ -1,27 +1,18 @@
-Geonode Tab Rotation · Chrome 118+
+Geonode IP · Manager 0.1.2 এবং Chrome 118 বা পরবর্তী সংস্করণ
+
+Manager-এর বর্তমান Geonode সংযোগ ব্যবহার করে ট্যাবটিকে একই গন্তব্যে নতুন সংযোগ নিতে বলবে। IP বরাদ্দ করে Geonode। আপনার সংযোগ Sticky হলে বা একই IP আবার বরাদ্দ হলে তিন সেকেন্ড পরেও একই IP থাকতে পারে।
 
 ইনস্টল
-ZIP Extract করুন। Chrome-এ chrome://extensions খুলুন। Developer mode চালু করে
-Load unpacked চাপুন। manifest.json যে ফোল্ডারে আছে, সেটি বাছুন।
+Manager 0.1.2 ইনস্টল করে Open Chrome চাপুন। সেই Chrome উইন্ডোতে chrome://extensions খুলুন। Developer mode চালু করুন। Load unpacked চেপে ইনস্টলের Chrome extension ফোল্ডারটি বাছুন। ডিফল্ট অবস্থান
+%LOCALAPPDATA%\Programs\Geonode Chrome Proxy Manager\Chrome extension
+
+ZIP ব্যবহার করলে সেটি Extract করে manifest.json যে ফোল্ডারে আছে সেটিও বেছে নিতে পারেন। Manager প্রতিটি নতুন সেশনে একটি অস্থায়ী Chrome প্রোফাইল খোলে, তাই নতুন সেশনে আবার Load unpacked লাগতে পারে।
 
 ব্যবহার
-১. Geonode dashboard-এ Residential / HTTP-HTTPS / Rotating বেছে endpoint নিন।
-   Dashboard-এ আপনার জন্য চালু থাকা অন্তত দুইটি rotating port দিন। Residential-এর
-   সাধারণ range 9000–9010। একই hostname ও credentials দুই port-এই কাজ করতে হবে।
-২. স্বাভাবিক Chrome-এ একটি HTTP/HTTPS পেজ খুলে extension আইকন চাপুন। Desktop
-   manager থেকে খোলা Chrome session-এর বদলে একটি আলাদা Chrome profile ব্যবহার করতে পারেন।
-৩. Proxy URL-এর scheme অনুযায়ী http:// বা https:// বাছুন। অ্যাকাউন্টের proxy
-   username ও password extension-এ লিখুন। http:// হলে Chrome থেকে proxy পর্যন্ত
-   authentication এনক্রিপ্ট করা হয় না। Password শুধু চলতি সেশনের মেমরিতে থাকে।
-৪. পেজ লোড / রিফ্রেশ, এক মিনিট বা তিন সেকেন্ড বেছে Start চাপুন। Chrome-এর
-   debugging বারটি এই ট্যাবের অনুরোধ নিয়ন্ত্রণের অনুমতি দেখায়। Cancel করলে সেশন থামবে।
-৫. “এই ট্যাবে IP দেখুন” চাপলে নির্বাচিত পেজের জায়গায় ipify-এর HTTPS ফল খুলবে।
-   রিফ্রেশ করুন বা টাইমারের জন্য অপেক্ষা করুন। পরপর দুইটি ফল একই হলে extension
-   “আগের মতোই” দেখাবে। নতুন proxy port-এও Geonode একই exit IP দিতে পারে।
-
-রিফ্রেশ মোডে নির্বাচিত ট্যাবের প্রধান GET পেজটি নেটওয়ার্কে যাওয়ার আগে port বদলায়।
-টাইমারে পেজটি নতুন GET অনুরোধে খোলে। পেজ তখনও লোড হলে সেই tick বাদ যায়।
-ঘুমন্ত কম্পিউটার বা স্থগিত Chrome-এ সময় পিছোতে পারে। চলমান ফর্ম বা অসমাপ্ত
-কাজ আছে এমন ট্যাবে টাইমার চালালে পেজ রিলোডে সেই কাজ হারাতে পারেন।
-Chrome proxy সেটিং একই সাধারণ profile-এর সব ট্যাবের জন্য প্রযোজ্য। Stop করলে
-extension তার proxy সেটিং ছেড়ে দেয়। Incognito ও chrome:// পেজে Start চলে না।
+একটি HTTP/HTTPS পেজ খুলুন। এক্সটেনশনে “IP কখন বদলাবে?” বেছে এই ট্যাবে Start চাপুন।
+• শুধু বোতাম চাপলে — “এখনই IP বদলান” চাপুন।
+• পেজ লোড বা রিফ্রেশ করলে — প্রধান পেজের পরের GET অনুরোধের আগে নতুন সংযোগ নেবে।
+• প্রতি ৩ সেকেন্ডে বা প্রতি ১ মিনিটে — নির্ধারিত সময় পেরোলে ট্যাবটি নতুন GET অনুরোধে খুলবে। তখনও পেজ লোড হলে সেই চেষ্টা বাদ যায়।
+চলতি সেশনেই সময় বদলানো যায়। টাইমারে পেজ রিলোড হওয়ায় অসমাপ্ত ফর্মের লেখা হারাতে পারেন।
+“এই ট্যাবে IP দেখুন” বর্তমান ট্যাবে ipify খুলবে। পরপর দুইটি ফল একই হলে “আগের মতোই” দেখাবে। অন্য সাইটের IP এই ফল থেকে নিশ্চিত করা যায় না।
+Chrome-এর debugging বারটি ট্যাব নিয়ন্ত্রণের জন্য। Stop করলে স্বয়ংক্রিয় রিলোড থামে।

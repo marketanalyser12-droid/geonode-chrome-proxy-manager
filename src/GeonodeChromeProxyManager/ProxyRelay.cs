@@ -13,6 +13,7 @@ internal sealed class ProxyRelay : IAsyncDisposable
     private readonly TcpListener listener = new(IPAddress.Loopback, 0);
     private readonly CancellationTokenSource shutdown = new();
     private readonly ConcurrentDictionary<int, Task> clients = new();
+    private readonly Dictionary<CancellationTokenSource, (string Target, Socket Browser)> tunnels = new();
     private readonly ProxyEndpoint endpoint;
     private readonly string authorization;
     private readonly Task acceptLoop;
@@ -53,8 +54,10 @@ internal sealed class ProxyRelay : IAsyncDisposable
     {
         using (browser)
         using (var gateway = new TcpClient())
-        using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(token))
+        using (var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token))
+        using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token))
         {
+            token = lifetime.Token;
             var browserStream = browser.GetStream();
             var replyStarted = false;
             string? destination = null;
@@ -79,9 +82,17 @@ internal sealed class ProxyRelay : IAsyncDisposable
                     await ReplyAsync(browserStream, "400 Bad Request", token).ConfigureAwait(false);
                     return;
                 }
+                if (!connect && new Uri(start[1]).Host.Equals("geonode-control.invalid", StringComparison.OrdinalIgnoreCase))
+                {
+                    await HandleControlAsync(browserStream, start, lines, token).ConfigureAwait(false);
+                    return;
+                }
 
                 if (connect)
+                {
                     destination = start[1];
+                    lock (tunnels) tunnels.Add(lifetime, (destination, browser.Client));
+                }
                 handshake.CancelAfter(TimeSpan.FromSeconds(20));
                 await gateway.ConnectAsync(endpoint.Host, endpoint.Port, deadline).ConfigureAwait(false);
                 await using var gatewayNetwork = gateway.GetStream();
@@ -165,7 +176,51 @@ internal sealed class ProxyRelay : IAsyncDisposable
                     catch (Exception failure) when (failure is IOException or OperationCanceledException) { }
                 }
             }
+            finally
+            {
+                lock (tunnels) tunnels.Remove(lifetime);
+            }
         }
+    }
+
+    private async Task HandleControlAsync(Stream stream, string[] start, string[] lines, CancellationToken token)
+    {
+        const string origin = "chrome-extension://odaoefbippadhikhcfilgcdlpegnodcb";
+        if (start[0] != "POST" || !lines.Skip(1).Any(line => line.Equals("Origin: " + origin, StringComparison.OrdinalIgnoreCase)) ||
+            !lines.Skip(1).Any(line => line.Equals("X-Geonode-Control: 1", StringComparison.OrdinalIgnoreCase)))
+        {
+            await ReplyAsync(stream, "403 Forbidden", token).ConfigureAwait(false);
+            return;
+        }
+        var path = new Uri(start[1]).AbsolutePath;
+        if (path == "/rotate")
+        {
+            const string header = "X-Geonode-Target:";
+            var target = lines.Skip(1).FirstOrDefault(line => line.StartsWith(header, StringComparison.OrdinalIgnoreCase))?[header.Length..].Trim();
+            if (target is null || !ValidTarget(target, true))
+            {
+                await ReplyAsync(stream, "400 Bad Request", token).ConfigureAwait(false);
+                return;
+            }
+            lock (tunnels)
+            {
+                foreach (var entry in tunnels.ToArray())
+                {
+                    if (!entry.Value.Target.Equals(target, StringComparison.OrdinalIgnoreCase)) continue;
+                    try { entry.Value.Browser.Shutdown(SocketShutdown.Both); }
+                    catch (SocketException) { }
+                    catch (ObjectDisposedException) { }
+                    entry.Key.Cancel();
+                }
+            }
+        }
+        else if (path != "/session")
+        {
+            await ReplyAsync(stream, "404 Not Found", token).ConfigureAwait(false);
+            return;
+        }
+        var response = "HTTP/1.1 204 No Content\r\nX-Geonode-Manager: 1\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(response), token).ConfigureAwait(false);
     }
 
     private static string ExplainStatus(int code) => code switch
